@@ -5,7 +5,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bos_animation import render_bos_animation, sanitize_animation_name
+from SuperSkeletor import render_bos_animation, sanitize_animation_name
 
 
 FRAMES = {

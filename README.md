@@ -10,8 +10,8 @@ For the complete rigging, animation, and export guide, see
 
 ## Quick start
 
-1. Enable **SuperSkeletor** in Blender's Add-ons preferences. If installing
-   from source, keep `SuperSkeletor.py` and `bos_animation.py` together.
+1. Enable **SuperSkeletor** in Blender's Add-ons preferences. The add-on is
+   the single file `SuperSkeletor.py`.
    The current add-on metadata targets Blender 5.1; the code also contains a
    compatibility path for legacy Actions.
 2. Import an S3O model with `s3o_import.py`, if needed. Make the collection
@@ -21,11 +21,14 @@ For the complete rigging, animation, and export guide, see
    **Create Skeleton**. Enable **Add IK targets to chains** first if you want
    automatic IK controllers; it is disabled by default.
 4. Create one or more Blender Actions. Under **Anim Exports**, click **New**,
-   choose an Action, and configure its per-Action options. An Action can occur
-   only once in the export list.
+   choose an Action, set its **First Frame**/**Last Frame** range, and
+   configure its per-Action options. An Action can occur only once in the
+   export list. Optionally pick a global **Power Stance** Action whose frame 1
+   is the restore pose for every entry with **First Frame Stance** enabled.
 5. Choose **Create BOS Includes (.h)**, **Create LUS**, or **Create LUS
-   Tween**. One file is written for each selected Action, beside the saved
-   blend file by default or in the configured export subfolder.
+   Tween**. One file is written for each selected Action, in the `Anim`
+   subfolder beside the saved blend file by default (configurable, or
+   disable **Export to Subfolder** to write beside the blend file).
 
 For an overview of the end-to-end workflow, start with this
 [video tutorial](https://www.youtube.com/watch?v=DaMLNfOR6KU).
@@ -89,9 +92,9 @@ such as `Walk_SIGNAL_MASK`, `Walk_DEFAULT_ANIM_TIME`, `Walk_STOP_SPEED`, and
 ## Recoil GLTF/GLB workflow
 
 For an S3O-derived GLTF/GLB model, export GLB with Blender's **+Y Up** option
-disabled and set the Scene custom property `s3ocompat=true`. Enable **glTF
-Workflow** before export to validate those settings and warn about animated
-non-identity local rest rotations. SuperSkeletor uses the same BOS/LUS axes
+disabled and set the Scene custom property `s3ocompat=true`. **glTF
+Workflow** is enabled by default and validates those settings and warns about
+animated non-identity local rest rotations. SuperSkeletor uses the same BOS/LUS axes
 for S3O and GLTF models; do not add `#define GLTF` or use deprecated GLTF
 axis-remapping compiler flags.
 

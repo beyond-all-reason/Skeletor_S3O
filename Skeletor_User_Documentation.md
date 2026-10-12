@@ -68,10 +68,9 @@ Kinematics](#skeleton-and-inverse-kinematics)
 2.  The current SuperSkeletor add-on from:
     [https://github.com/Beherith/Skeletor_S3O](https://github.com/Beherith/Skeletor_S3O)
 
-3.  Enable **SuperSkeletor** in Blender's Add-ons preferences. When
-    installing from source, keep `SuperSkeletor.py` and `bos_animation.py`
-    together. `skeletorscript.py` is the legacy exporter and is not the
-    add-on described in this guide.
+3.  Enable **SuperSkeletor** in Blender's Add-ons preferences. The add-on is
+    the single file `SuperSkeletor.py`. `skeletorscript.py` is the legacy
+    exporter and is not the add-on described in this guide.
 
 4.  Enable `s3o_import.py` too when importing S3O files directly. UpSpring
     remains useful for inspecting or repairing S3O hierarchies, but is not
@@ -189,10 +188,16 @@ entry with a selected Action and creates one file per Action.
 
 The options belong to the selected Anim Export entry:
 
+- **First Frame** and **Last Frame** limit the exported part of the Action
+  (inclusive; defaults 1–100). Only keys inside this range are sampled.
 - **Is Walk Script** makes the animation loop. Its walk-specific options are
-  **Variable Speed**, **Variable Scale**, and **Variable Amplitude**.
-- **First Frame Stance** records the first frame as the pose to restore when
-  stopping. It is enabled by default.
+  **Variable Speed** (on by default), **Variable Scale**, and **Variable
+  Amplitude**; they are greyed out unless Is Walk Script is enabled.
+- **First Frame Stance** sets the pose to restore when stopping. If a global
+  **Power Stance** Action is selected in the **Export** section, frame 1 of
+  that Action is the stance and the clip's own first key is exported as
+  animation. Without a Power Stance Action, the clip's first key in range is
+  the stance. It is enabled by default.
 - **All Transforms on First Frame** explicitly emits every transform on the
   first written animation frame, which is useful when a consumer needs a
   complete initial pose.
@@ -267,7 +272,9 @@ The first keyframe at pos 1 should be the default idle position of the
 unit, so the first step is animated nicely. **You can pose your unit on
 the first keyframe to its 'idle' stance; it does not have to be all zeros.**
 Keep **First Frame Stance** enabled for this Action if you want the generated
-stop function to return to that pose; otherwise its fallback is zero.
+stop function to return to that pose; otherwise its fallback is zero. To share
+one idle pose across all Actions, select it as the **Power Stance** Action
+instead (see [Power Stance](#starting-position---power-stance)).
 
 You do not need blank LocRot keys on a pelvis or another non-IK bone.
 SuperSkeletor samples the evaluated pose at the Action's location and
@@ -362,6 +369,11 @@ It is recommended to start the death animation from the same power
 stance (or neutral) pose that's in the walk animation file. Put the
 first actual death keyframe about 10-15 frames from the neutral stance,
 to give some time so that all animated pieces can achieve that position.
+
+Put that pose on frame 1 of a dedicated Action and select it as **Power
+Stance** in the **Export** section. Every Anim Export entry with **First Frame
+Stance** enabled then uses it as its stance/restore pose, and the clip's own
+first key is exported as the first animation step.
 ![](images/media/image2.png)
 
 ### Exporting death animations and wrecks
@@ -430,10 +442,11 @@ frames!!
 # Exporting actions
 
 Save the `.blend` file, add the Actions you want under **Anim Exports**, and
-click an export button in the **Export** section. By default, each file is
-written beside the blend file as `[blend]_[action]` plus its extension. Enable
-**Export to Subfolder** to write them into a named folder beside the blend
-file instead.
+click an export button in the **Export** section. By default, **Export to
+Subfolder** is enabled and each file is written as `[blend]_[action]` plus its
+extension into an `Anim` folder beside the blend file. Change **Path** to use
+another folder name, or disable **Export to Subfolder** to write beside the
+blend file instead.
 
 Action names are converted to safe BOS identifiers and filenames: invalid
 characters become underscores, and a leading digit receives an underscore.
@@ -518,7 +531,7 @@ still required for export.
 
 For Recoil GLTF/GLB models, export the GLB with Blender's **+Y Up** option
 disabled and set the Scene custom property `s3ocompat=true` for an
-S3O-derived model. Enable **glTF Workflow** before export to have
+S3O-derived model. **glTF Workflow** is enabled by default and has
 SuperSkeletor check these conditions and warn about animated non-identity
 local rest rotations. BOS/LUS axes remain the same as the S3O workflow: do
 not add a `#define GLTF` or use deprecated GLTF axis-remapping compiler
@@ -537,8 +550,9 @@ Check the following before adding dummy keys:
 - At least one **Anim Export** entry has an Action selected.
 - The scene's effective FPS (FPS divided by FPS Base) is exactly 30.
 - The exporter must obtain at least two distinct integer-frame samples; a
-  walk needs at least three. It normally uses location and rotation keys and
-  falls back to sampling the Action range every three frames when none exist.
+  walk needs at least three. It normally uses location and rotation keys
+  inside the entry's **First Frame**/**Last Frame** range and falls back to
+  sampling that range every three frames when none exist.
 - No key is on a fractional frame, and selected Action names do not collide
   after BOS identifier sanitization.
 - An armature with deform bones exists in the scene.

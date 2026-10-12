@@ -15,7 +15,7 @@
 bl_info = {
 	"name": "SuperSkeletor",
 	"author": "Beherith  <mysterme@gmail.com>",
-	"version": (1, 3, 0),
+	"version": (1, 5, 0),
 	"blender": (5, 1, 0),
 	"location": "3D View > Side panel (SuperSkeletor)",
 	"description": "Create a Skeleton and batch-export BOS/LUS for SpringRTS / Recoil / Beyond All Reason. Compatible with Blender 2.80 – 5.1+",
@@ -51,13 +51,463 @@ FullDebug = False
 
 
 import logging
+import re
 import time
 from pathlib import Path
 
-try:
-	from .bos_animation import render_bos_animation, sanitize_animation_name
-except ImportError:  # Blender can install/run this add-on as loose source files.
-	from bos_animation import render_bos_animation, sanitize_animation_name
+# --- BOS animation renderer (Blender-independent; covered by tests/test_bos_animation.py) ---
+BOS_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def sanitize_animation_name(name):
+	"""Return a BOS-safe name while preserving one output character per input.
+
+	An absent name becomes ``Walk``. Invalid characters are replaced one for
+	one with underscores; a leading digit is retained and prefixed with an
+	underscore.
+	"""
+	if not isinstance(name, str) or not name:
+		return "Walk"
+	cleaned = "".join(
+		ch if (ch.isascii() and (ch.isalpha() or ch.isdigit() or ch == "_")) else "_"
+		for ch in name
+	)
+	if cleaned[0].isdigit():
+		cleaned = "_" + cleaned
+	return cleaned
+
+
+def validate_action_name(name):
+	"""Compatibility helper returning the normalized BOS animation name."""
+	return sanitize_animation_name(name)
+
+
+def _number(value, brackets):
+	if abs(float(value)) < 0.0000005:
+		value = 0.0
+	return "%s%.6f%s" % (brackets[0], float(value), brackets[1])
+
+
+def _runtime_target(value, kind, namespace, variable_scale, variable_amplitude):
+	brackets = ("[", "]") if kind == "move" else ("<", ">")
+	expr = _number(value, brackets)
+	if kind == "move" and variable_scale and variable_amplitude:
+		return "(((%s * %s_MOVESCALE) / 10000) * %s_amplitude)" % (expr, namespace, namespace)
+	if kind == "move" and variable_scale:
+		return "((%s * %s_MOVESCALE) / 100)" % (expr, namespace)
+	if variable_amplitude:
+		# COB angle constants have much less precision than linear constants. Do
+		# the division after multiplying turn targets so sub-degree values survive.
+		return "((%s * %s_amplitude) / 100)" % (expr, namespace)
+	return expr
+
+
+def _runtime_speed(value, kind, namespace, variable_scale, variable_amplitude):
+	brackets = ("[", "]") if kind == "move" else ("<", ">")
+	expr = _number(value, brackets)
+	if kind == "move" and variable_scale and variable_amplitude:
+		return "(((%s * %s_MOVESCALE) / 10000) * %s_amplitude)" % (expr, namespace, namespace)
+	if kind == "move" and variable_scale:
+		return "((%s * %s_MOVESCALE) / 100)" % (expr, namespace)
+	if variable_amplitude:
+		return "((%s / 100) * %s_amplitude)" % (expr, namespace)
+	return expr
+
+
+def _append_common_configuration(lines, namespace, *, is_walk, uses_unit_speed, variable_speed,
+								 variable_amplitude, variable_scale):
+	lines.extend([
+		"// Times here are specified as milliseconds per frame. So 33 is the default speed.",
+		"// If you want to accelerate or decelerate the animation, adjust this accordingly.",
+		"// Best results are always with the default baked animation time of 33, so consider remastering the animation if it differs significantly.",
+		"#ifndef %s_DEFAULT_ANIM_TIME" % namespace,
+		"\t#define %s_DEFAULT_ANIM_TIME 33" % namespace,
+		"#endif",
+		"",
+	])
+
+	speed_only = variable_speed and not variable_amplitude
+	if speed_only:
+		lines.extend([
+			"// Controls the shortest permitted time per animation frame.",
+			"#ifndef %s_MIN_ANIM_TIME" % namespace,
+			"\t#define %s_MIN_ANIM_TIME (%s_DEFAULT_ANIM_TIME/2)" % (namespace, namespace),
+			"#endif",
+			"",
+			"// Controls the longest permitted time per animation frame.",
+			"#ifndef %s_MAX_ANIM_TIME" % namespace,
+			"\t#define %s_MAX_ANIM_TIME (%s_DEFAULT_ANIM_TIME*3)" % (namespace, namespace),
+			"#endif",
+			"",
+		])
+	elif variable_amplitude:
+		lines.extend([
+			"// Controls the lowest speed percentage for the animation, given as a fraction of mastered speed",
+			"#ifndef %s_MIN_SPEED_PERCENT" % namespace,
+			"\t#define %s_MIN_SPEED_PERCENT 33" % namespace,
+			"#endif",
+			"",
+			"// Controls the highest speed percentage for the animation, given as a fraction of mastered speed",
+			"#ifndef %s_MAX_SPEED_PERCENT" % namespace,
+			"\t#define %s_MAX_SPEED_PERCENT 175" % namespace,
+			"#endif",
+			"",
+			"// Blends cadence and transform amplitude. 100 changes cadence only; 0 changes amplitude only.",
+			"#ifndef %s_BLEND_PERCENT" % namespace,
+			"\t#define %s_BLEND_PERCENT 60" % namespace,
+			"#endif",
+			"",
+		])
+
+	if variable_scale:
+		lines.extend([
+			"// This is a hard-coded scaling factor affecting moves only that is only needed if the model is ever upscaled (turns are unaffected by model scaling)",
+			"#ifndef %s_MOVESCALE" % namespace,
+			"\t#define %s_MOVESCALE 100" % namespace,
+			"#endif",
+			"",
+		])
+
+	lines.extend([
+		"// The default signal mask is just movement. Please ensure that you change it if you want the animation to be interruptible by other signals.",
+		"#ifndef %s_SIGNAL_MASK" % namespace,
+		"\t#define %s_SIGNAL_MASK SIGNAL_MOVE" % namespace,
+		"#endif",
+		"",
+	])
+
+	if is_walk:
+		lines.extend([
+			"// The canonical way to override the duration of the first frame (e.g. from stance to walk loop) is by setting this count.",
+			"#ifndef %s_FIRST_FRAME_COUNT" % namespace,
+			"\t#define %s_FIRST_FRAME_COUNT 3" % namespace,
+			"#endif",
+			"",
+		])
+
+	lines.extend([
+		"// The speed at which the stop animation should play, expressed in realative percent of the mastering",
+		"#ifndef %s_STOP_SPEED" % namespace,
+		"\t#define %s_STOP_SPEED 100" % namespace,
+		"#endif",
+		"",
+	])
+
+	if uses_unit_speed:
+		lines.extend([
+			"// Call this from Create(), this is the quick initializer that ensure maxSpeed is set and has a minimum value of 1.",
+			"#ifndef %s_INIT" % namespace,
+			"\t#define %s_INIT()\\" % namespace,
+			"\t\tmaxSpeed = get (MAX_SPEED); \\",
+			"\t\tif (maxSpeed < 1) maxSpeed = 1;",
+			"#endif",
+			"",
+		])
+
+	if speed_only:
+		lines.extend([
+			"// The following macro is used only within the script itself, and adjusts animation timing to unit speed.",
+			"// It also keeps track of fractional milliseconds of animation time needed.",
+			"#ifndef %s_CALC_DESIRED_FRAMES" % namespace,
+			"\t#define %s_CALC_DESIRED_FRAMES() \\" % namespace,
+			"\t\t%s_currentTime = %s_DEFAULT_ANIM_TIME * maxSpeed / (get (CURRENT_SPEED) + 1); \\" % (namespace, namespace),
+			"\t\tif (%s_currentTime < %s_MIN_ANIM_TIME) %s_currentTime = %s_MIN_ANIM_TIME; \\" % (namespace, namespace, namespace, namespace),
+			"\t\tif (%s_currentTime > %s_MAX_ANIM_TIME) %s_currentTime = %s_MAX_ANIM_TIME; \\" % (namespace, namespace, namespace, namespace),
+			"\t\t%s_currentTime = %s_desiredFrames * %s_currentTime + %s_remainder_ms; \\" % (namespace, namespace, namespace, namespace),
+			"\t\t%s_remainder_ms = %s_currentTime %% 33; \\" % (namespace, namespace),
+			"\t\t%s_desiredFrames = %s_currentTime / 33; \\" % (namespace, namespace),
+			"\t\tif (%s_desiredFrames < 1) %s_desiredFrames = 1;" % (namespace, namespace),
+			"#endif",
+			"",
+		])
+	elif variable_amplitude:
+		lines.extend([
+			"// The following macro blends cadence and animation amplitude while preserving the resulting ground speed.",
+			"// It also keeps track of fractional milliseconds of animation time needed.",
+			"#ifndef %s_CALC_DESIRED_FRAMES_AMPLITUDE" % namespace,
+			"\t#define %s_CALC_DESIRED_FRAMES_AMPLITUDE() \\" % namespace,
+			"\t\t%s_speedPercent = (100 * get(CURRENT_SPEED)) / maxSpeed; \\" % namespace,
+			"\t\tif (%s_speedPercent < %s_MIN_SPEED_PERCENT) %s_speedPercent = %s_MIN_SPEED_PERCENT; \\" % (namespace, namespace, namespace, namespace),
+			"\t\tif (%s_speedPercent > %s_MAX_SPEED_PERCENT) %s_speedPercent = %s_MAX_SPEED_PERCENT; \\" % (namespace, namespace, namespace, namespace),
+			"\t\t%s_amplitude = 100 + (((%s_speedPercent - 100) * (100 - %s_BLEND_PERCENT)) / 100); \\" % (namespace, namespace, namespace),
+		])
+		if variable_speed:
+			lines.append("\t\t%s_currentTime = (%s_DEFAULT_ANIM_TIME * %s_amplitude) / %s_speedPercent; \\" % (namespace, namespace, namespace, namespace))
+		else:
+			lines.append("\t\t%s_currentTime = %s_DEFAULT_ANIM_TIME; \\" % (namespace, namespace))
+		lines.extend([
+			"\t\t%s_currentTime = %s_desiredFrames * %s_currentTime + %s_remainder_ms; \\" % (namespace, namespace, namespace, namespace),
+			"\t\t%s_remainder_ms = %s_currentTime %% 33; \\" % (namespace, namespace),
+			"\t\t%s_desiredFrames = %s_currentTime / 33; \\" % (namespace, namespace),
+			"\t\tif (%s_desiredFrames < 1) %s_desiredFrames = 1;" % (namespace, namespace),
+			"#endif",
+			"//get PRINT (get (GAME_FRAME), %s_speedPercent, %s_currentTime, %s_amplitude);" % (namespace, namespace, namespace),
+			"",
+		])
+	else:
+		lines.extend([
+			"// The following macro is used only within the script itself, and keeps track of fractional milliseconds of animation time needed.",
+			"// It does not depend on unit speed, so it is suitable for idle and death animations.",
+			"#ifndef %s_CALC_DESIRED_FRAMES" % namespace,
+			"\t#define %s_CALC_DESIRED_FRAMES() \\" % namespace,
+			"\t\t%s_currentTime = %s_desiredFrames * %s_DEFAULT_ANIM_TIME + %s_remainder_ms; \\" % (namespace, namespace, namespace, namespace),
+			"\t\t%s_remainder_ms = %s_currentTime %% 33; \\" % (namespace, namespace),
+			"\t\t%s_desiredFrames = %s_currentTime / 33; \\" % (namespace, namespace),
+			"\t\tif (%s_desiredFrames < 1) %s_desiredFrames = 1;" % (namespace, namespace),
+			"#endif",
+			"",
+		])
+
+
+def render_bos_animation(
+	animframes,
+	action_name,
+	*,
+	is_walk=True,
+	is_death=False,
+	variable_speed=True,
+	variable_scale=False,
+	variable_amplitude=False,
+	first_frame_stance=True,
+	all_transforms_first=False,
+	assimp=False,
+	move_scale=1.0,
+	piece_name_prefix="",
+	piece_hierarchy=None,
+	fps=30,
+	minimum_delta=0.0001,
+	source_path="",
+):
+	"""Render sampled ``{frame: {piece: {channel: value}}}`` data as a BOS header.
+
+	The lowest frame in ``animframes`` is the stance/restore pose and is not
+	emitted as a step. SuperSkeletor injects Power Stance (evaluated at frame 1
+	of that Action) as that lowest frame so the clip's own first key is written.
+	"""
+	namespace = sanitize_animation_name(action_name)
+	if not BOS_IDENTIFIER.fullmatch(namespace):
+		raise ValueError("Unable to make a valid BOS identifier from %r" % (action_name,))
+	if float(fps) != 30.0:
+		raise ValueError("BOS animation export requires a 30 FPS Blender scene")
+	times = sorted(animframes)
+	if len(times) < 2:
+		raise ValueError("Animation needs at least two distinct integer keyframes")
+	if is_walk and len(times) < 3:
+		raise ValueError("A looping animation needs a stance/entry frame and at least one loop frame")
+	if any(not isinstance(t, int) for t in times) or any(b <= a for a, b in zip(times, times[1:])):
+		raise ValueError("Animation keyframes must resolve to distinct integer Blender frames")
+
+	# Standstill animations must never read CURRENT_SPEED. Walk options remain
+	# independent: speed can alter cadence, amplitude, both, or neither.
+	variable_speed = bool(is_walk and variable_speed)
+	variable_amplitude = bool(is_walk and variable_amplitude)
+	uses_unit_speed = variable_speed or variable_amplitude
+	variable_scale = bool(variable_scale)
+
+	axes = ["x-axis", "y-axis" if assimp else "z-axis", "z-axis" if assimp else "y-axis"]
+	multipliers = {
+		"move": (1.0, 1.0, 1.0),
+		"turn": (1.0, 1.0, -1.0) if assimp else (-1.0, -1.0, 1.0),
+	}
+	lines = [
+		"// This is an animation header generated by SuperSkeletor for the file %s" % (source_path or "..."),
+		"// This header file should be directly #included into the target unit script.",
+		"",
+	]
+	if is_walk and uses_unit_speed:
+		lines.extend([
+			"// These two static-var's MUST be declared in the script that includes this header.",
+			"// static-var isMoving, maxSpeed;",
+			"",
+			"// Im uncertain if the isMoving is really needed, but it doesnt cost much and it works.",
+			"",
+		])
+	elif is_walk:
+		lines.extend([
+			"// This static-var MUST be declared in the script that includes this header.",
+			"// static-var isMoving;",
+			"",
+		])
+	lines.extend([
+		"// The animation function's name gets exported as %s, e.g. WALK" % namespace,
+		"",
+	])
+	_append_common_configuration(
+		lines,
+		namespace,
+		is_walk=is_walk,
+		uses_unit_speed=uses_unit_speed,
+		variable_speed=variable_speed,
+		variable_amplitude=variable_amplitude,
+		variable_scale=variable_scale,
+	)
+
+	stance = {}
+	# times[0] is stance only (Power Stance pose when the add-on injected it).
+	first = animframes[times[0]]
+	if first_frame_stance:
+		for piece, channels in first.items():
+			for channel, value in channels.items():
+				stance[(piece, channel)] = float(value)
+	all_channels = {
+		(piece, channel)
+		for frame in animframes.values()
+		for piece, values in frame.items()
+		for channel in values
+	}
+	for piece, channel in sorted(all_channels - set(stance)):
+		lines.append("// WARNING: %s %s has no first-frame stance; stop fallback is zero." % (piece, channel))
+	if all_channels - set(stance):
+		lines.append("")
+
+	piece_hierarchy = piece_hierarchy or {}
+	exploded = set()
+
+	def explode_with_children(piece, indent, result):
+		if piece in exploded:
+			return
+		result.append("%sexplode %s%s type FALL | SMOKE | FIRE | NOHEATCLOUD;" % (indent, piece_name_prefix, piece))
+		result.append("%shide %s%s;" % (indent, piece_name_prefix, piece))
+		exploded.add(piece)
+		for child in piece_hierarchy.get(piece, ()):
+			explode_with_children(child, indent, result)
+
+	def previous_value(frame_index, piece, channel):
+		for index in range(frame_index - 1, -1, -1):
+			if channel in animframes[times[index]].get(piece, {}):
+				return float(animframes[times[index]][piece][channel])
+		return 0.0
+
+	calc_macro = "%s_CALC_DESIRED_FRAMES_AMPLITUDE" % namespace if variable_amplitude else "%s_CALC_DESIRED_FRAMES" % namespace
+
+	def emit_interval(frame_index, indent, first_interval=False):
+		frame_time = times[frame_index]
+		delta_frames = frame_time - times[frame_index - 1]
+		result = [
+			"%s%s_desiredFrames = %d;" % (indent, namespace, delta_frames),
+			"%s%s();" % (indent, calc_macro),
+		]
+		if first_interval and is_walk:
+			result.extend([
+				"#ifdef %s_FIRST_FRAME_COUNT" % namespace,
+				"%s%s_desiredFrames = %s_FIRST_FRAME_COUNT;" % (indent, namespace, namespace),
+				"%sif (%s_desiredFrames < 1) %s_desiredFrames = 1;" % (indent, namespace, namespace),
+				"#endif",
+			])
+			if variable_amplitude:
+				result.extend([
+					"%s// Note that due to COB angular constants being 182, <1> == 182 in integers, putting the division by 100 only makes sense on speed terms, which are much larger. On the turn axis targets, constant folding would truncate our small, less than <1> angles" % indent,
+					"%s// Moves have a linear constant of 64K, so there we can safely put the division by 100 before the mults with amplitude." % indent,
+				])
+		frame = animframes[frame_time]
+		force_all = all_transforms_first and frame_index == 1
+		for piece in sorted(frame):
+			if piece.startswith("PC_"):
+				continue
+			for channel, raw_value in sorted(frame[piece].items()):
+				if channel.startswith("location"):
+					kind = "move"
+				elif channel in ("rot0", "rot1", "rot2"):
+					kind = "turn"
+				else:
+					continue
+				axis_index = int(channel[-1])
+				value = float(raw_value) * multipliers[kind][axis_index]
+				prev = previous_value(frame_index, piece, channel) * multipliers[kind][axis_index]
+				if kind == "move":
+					value *= float(move_scale)
+					prev *= float(move_scale)
+				if abs(value - prev) < minimum_delta and not force_all:
+					continue
+				if is_death and kind == "move" and abs(value - prev) > 100:
+					explode_with_children(piece, indent, result)
+					continue
+				speed = abs(value - prev) * 30.0
+				if force_all and speed < 3.0:
+					speed = max(abs(value) * 30.0, 3.0)
+				target_expr = _runtime_target(value, kind, namespace, variable_scale, variable_amplitude)
+				speed_expr = _runtime_speed(speed, kind, namespace, variable_scale, variable_amplitude)
+				result.append(
+					"%s%s %s%s to %s %s speed %s / %s_desiredFrames;"
+					% (indent, kind, piece_name_prefix, piece, axes[axis_index], target_expr, speed_expr, namespace)
+				)
+		result.append("%ssleep ((33 * %s_desiredFrames) - 1);" % (indent, namespace))
+		return result
+
+	lines.extend([
+		"// Start-script %s(); usually in StartMoving()" % namespace,
+		"%s() {//Created by https://github.com/Beherith/Skeletor_S3O from %s" % (namespace, source_path or "..."),
+		"\tset-signal-mask %s_SIGNAL_MASK;" % namespace,
+		"\tvar %s_remainder_ms;" % namespace,
+		"\tvar %s_currentTime;" % namespace,
+	])
+	if variable_amplitude:
+		lines.append("\tvar %s_speedPercent;" % namespace)
+	lines.append("\tvar %s_desiredFrames;" % namespace)
+	if variable_amplitude:
+		lines.append("\tvar %s_amplitude; // Always expressed in percent." % namespace)
+	if uses_unit_speed:
+		lines.append("\t//%s_remainder_ms = RAND(0, 66); // Could make sense to randomize by 1 or 2 frames, but hardly noticeable anyway." % namespace)
+	lines.append("")
+
+	if is_walk:
+		lines.append("\tif (isMoving) { // The first frame of the walking animation MUST be done at at most 2x the desired frames.")
+		lines.extend(emit_interval(1, "\t\t", first_interval=True))
+		lines.extend(["\t}", "\twhile (isMoving) {"])
+		for index in range(2, len(times)):
+			lines.append("\t\tif (isMoving) { //Frame:%d" % times[index])
+			lines.extend(emit_interval(index, "\t\t\t"))
+			lines.append("\t\t}")
+		lines.append("\t}")
+	else:
+		for index in range(1, len(times)):
+			lines.append("\t// Frame:%d" % times[index])
+			lines.extend(emit_interval(index, "\t", first_interval=index == 1))
+	lines.extend(["}", ""])
+
+	stop_name = "STOP_" + namespace
+	lines.extend([
+		"// Call-script this when you want to stop the animation",
+		"// This is generated by collecting the maximum speeds during the animation, so it is dependant on the setup, but should still be adjustable via %s_STOP_SPEED" % namespace,
+		"%s() {" % stop_name,
+	])
+	for piece, channel in sorted(all_channels):
+		if piece.startswith("PC_"):
+			continue
+		kind = "move" if channel.startswith("location") else "turn" if channel in ("rot0", "rot1", "rot2") else None
+		if kind is None:
+			continue
+		axis_index = int(channel[-1])
+		neutral = stance.get((piece, channel), 0.0) * multipliers[kind][axis_index]
+		if kind == "move":
+			neutral *= float(move_scale)
+		max_speed = 0.1
+		for index in range(1, len(times)):
+			if channel not in animframes[times[index]].get(piece, {}):
+				continue
+			current = float(animframes[times[index]][piece][channel])
+			previous = previous_value(index, piece, channel)
+			max_speed = max(max_speed, abs(current - previous) * 30.0 / (times[index] - times[index - 1]))
+		if kind == "move":
+			max_speed *= float(move_scale)
+		if kind == "move" and variable_scale:
+			target_expr = "((%s * %s_MOVESCALE) / 100)" % (_number(neutral, ("[", "]")), namespace)
+			speed_expr = "((((%s * %s_MOVESCALE) / 100) * %s_STOP_SPEED) / 100)" % (
+				_number(max_speed, ("[", "]")), namespace, namespace
+			)
+		else:
+			target_expr = _number(neutral, ("[", "]") if kind == "move" else ("<", ">"))
+			speed_expr = _number(max_speed, ("[", "]") if kind == "move" else ("<", ">"))
+			speed_expr = "((%s / 100) * %s_STOP_SPEED)" % (speed_expr, namespace)
+		lines.append(
+			"\t%s %s%s to %s %s speed %s;"
+			% (kind, piece_name_prefix, piece, axes[axis_index], target_expr, speed_expr)
+		)
+	lines.extend(["}", ""])
+	return "\n".join(lines)
+
+
+# --- end BOS animation renderer ---
 
 logger = logging.getLogger('skeletor_logger')
 logger.setLevel(logging.DEBUG)
@@ -141,11 +591,17 @@ def anim_action_poll(self, action):
 	return True
 
 
-def has_valid_anim_export(context):
+def anim_needs_power_stance(item):
+	return item.action is not None and bool(item.firstframestance)
+
+
+def power_stance_missing(context):
 	settings = getattr(context.scene, "super_skeletor", None)
 	if settings is None:
 		return False
-	return any(item.action is not None for item in settings.anim_exports)
+	if getattr(settings, "power_stance_action", None) is not None:
+		return False
+	return any(anim_needs_power_stance(item) for item in settings.anim_exports)
 
 
 def sanitize_subfolder(raw):
@@ -264,6 +720,40 @@ def pose_solved_euler(pose_bone):
 		**conversion_args,
 	)
 	return pose_export_euler(offset)
+
+
+def anim_item_frame_window(item):
+	start = int(getattr(item, "frame_start", 1))
+	end = int(getattr(item, "frame_end", 100))
+	if end < start:
+		start, end = end, start
+	return start, end
+
+
+def evaluate_power_stance_pose(context, arm, action):
+	"""Evaluate Power Stance Action at frame 1 on the export armature."""
+	scene = context.scene
+	prev_action = None
+	prev_slot = None
+	if arm.animation_data is not None:
+		prev_action = arm.animation_data.action
+		prev_slot = getattr(arm.animation_data, "action_slot", None)
+	prev_frame = scene.frame_current
+	try:
+		assign_action_to_arm(arm, action)
+		scene.frame_set(1)
+		if hasattr(context, "view_layer"):
+			context.view_layer.update()
+		return collect_full_piece_transforms(arm)
+	finally:
+		if arm.animation_data is not None:
+			arm.animation_data.action = prev_action
+			if prev_slot is not None and hasattr(arm.animation_data, "action_slot"):
+				try:
+					arm.animation_data.action_slot = prev_slot
+				except Exception:
+					pass
+		scene.frame_set(prev_frame)
 
 
 def collect_full_piece_transforms(arm):
@@ -402,9 +892,21 @@ class SuperSkeleAnimItem(PropertyGroup):
 		default=False
 	)
 	firstframestance: BoolProperty(
-		name="First Keyframe Stance",
-		description="The first keyframe contains an idle stance (non zero) that the unit returns to when not walking",
+		name="First Frame Stance",
+		description="Restore pose when stopping: the global Power Stance action (frame 1) if set, otherwise this clip's first key",
 		default=True
+	)
+	frame_start: IntProperty(
+		name="First Frame",
+		description="First frame of this Action to export (inclusive)",
+		default=1,
+		min=0
+	)
+	frame_end: IntProperty(
+		name="Last Frame",
+		description="Last frame of this Action to export (inclusive)",
+		default=100,
+		min=0
 	)
 	all_transforms_first: BoolProperty(
 		name="All Transforms on First Frame",
@@ -447,7 +949,7 @@ class MySettings(PropertyGroup):
 	gltf_workflow: BoolProperty(
 		name="glTF Workflow",
 		description="Validate the Recoil GLTF workflow; exported BOS/LUS axes remain identical to S3O",
-		default=False
+		default=True
 	)
 	skinning: BoolProperty(
 		name="Export for Skinning",
@@ -457,12 +959,17 @@ class MySettings(PropertyGroup):
 	export_to_subfolder: BoolProperty(
 		name="Export to Subfolder",
 		description="Write exported files into a folder next to the .blend file",
-		default=False
+		default=True
 	)
 	export_subfolder: StringProperty(
 		name="Path",
-		description="Folder name created next to the .blend file (example: Anims)",
-		default="Anims"
+		description="Folder name created next to the .blend file (example: Anim)",
+		default="Anim"
+	)
+	power_stance_action: PointerProperty(
+		name="Power Stance",
+		type=bpy.types.Action,
+		description="Action whose frame 1 is the First Frame Stance pose for every Anim that has First Frame Stance enabled"
 	)
 	multiply_move_scale: BoolProperty(
 		name="Multiply Movement Scale",
@@ -488,7 +995,6 @@ class Skelepanel(bpy.types.Panel):
 	def draw(self, context):
 		layout = self.layout
 		settings = context.scene.super_skeletor
-		can_export = has_valid_anim_export(context)
 
 		skel = layout.box()
 		skel.label(text="Skeleton")
@@ -513,14 +1019,17 @@ class Skelepanel(bpy.types.Panel):
 		path_col.enabled = settings.export_to_subfolder
 		path_col.prop(settings, "export_subfolder", text="Path")
 
+		export_box.prop(settings, "power_stance_action", text="Power Stance")
+		if power_stance_missing(context):
+			export_box.label(text="No Power Stance: each clip's first key is its stance", icon="INFO")
+
 		export_box.prop(settings, "multiply_move_scale", text="Multiply Movement Scale")
 		scale_col = export_box.column()
 		scale_col.enabled = settings.multiply_move_scale
 		scale_col.prop(settings, "move_scale_multiplier", text="Multiplier")
 
 		row = export_box.row()
-		row.enabled = can_export
-		row.operator("sskele.createbos", text="Create BOS Includes (.h)")
+		row.operator("superskele.export_bos", text="Create BOS Includes (.h)", icon="EXPORT")
 		fps = get_scene_fps(context.scene)
 		if fps != 30.0:
 			warning = export_box.row()
@@ -529,11 +1038,9 @@ class Skelepanel(bpy.types.Panel):
 		else:
 			export_box.label(text="BOS includes use per-animation configuration macros", icon="INFO")
 		row = export_box.row()
-		row.enabled = can_export
-		row.operator("sskele.createlus", text="Create LUS")
+		row.operator("superskele.export_lus", text="Create LUS")
 		row = export_box.row()
-		row.enabled = can_export
-		row.operator("sskele.createlustween", text="Create LUS Tween")
+		row.operator("superskele.export_lus_tween", text="Create LUS Tween")
 
 		layout.separator()
 
@@ -549,6 +1056,9 @@ class Skelepanel(bpy.types.Panel):
 			rm = row.operator("sskele.anim_remove", text="", icon="X")
 			rm.index = i
 			sub.prop(item, "action", text="Action")
+			range_row = sub.row(align=True)
+			range_row.prop(item, "frame_start", text="First Frame")
+			range_row.prop(item, "frame_end", text="Last Frame")
 			sub.prop(item, "is_walk", text="Is Walk Script")
 			walk_opts = sub.column()
 			walk_opts.enabled = item.is_walk
@@ -1053,21 +1563,17 @@ class SimpleBoneAnglesPanel(bpy.types.Panel):
 														   )
 			row.label(text=rotation_text)
 
-class SkeletorBOSMaker(bpy.types.Operator):
-	bl_idname = "sskele.createbos"
-	bl_label = "Create BOS"
-	bl_description = "Export selected Anim entries as include-ready [blend]_[action].h files"
-	bl_options = {'REGISTER', 'UNDO'}
+class SkeletorExportBase:
+	"""Shared Anim Export logic. Kept unregistered: Blender cannot dispatch to a
+	registered Operator class that other registered Operators subclass."""
 	export_suffix = ".h"
 	bos_include_export = True
-
-	@classmethod
-	def poll(cls, context):
-		return has_valid_anim_export(context)
 
 	def execute(self, context):
 		settings = context.scene.super_skeletor
 		fps = get_scene_fps(context.scene)
+		if power_stance_missing(context):
+			logger.info("No Power Stance action set; First Frame Stance uses each clip's first key")
 		if self.bos_include_export and fps != 30.0:
 			self.report({'ERROR'}, "BOS animation export requires a 30 FPS Blender scene")
 			return {'CANCELLED'}
@@ -1211,6 +1717,10 @@ class SkeletorBOSMaker(bpy.types.Operator):
 					if abs(raw_frame - resolved_frame) > 0.00001:
 						invalid_sample_frames.add(raw_frame)
 					sample_frames.add(resolved_frame)
+		item = getattr(self, "current_anim_item", None)
+		range_start, range_end = anim_item_frame_window(item) if item is not None else (None, None)
+		if range_start is not None:
+			sample_frames = {frame for frame in sample_frames if range_start <= frame <= range_end}
 		if invalid_sample_frames:
 			message = "BOS keyframes must be on distinct integer Blender frames: " + ", ".join(
 				"%.3f" % value for value in sorted(invalid_sample_frames)
@@ -1220,21 +1730,24 @@ class SkeletorBOSMaker(bpy.types.Operator):
 			return False
 
 		if sample_frames:
-			logger.info(f'Baking evaluated pose on {len(sample_frames)} keyframe(s)')
+			logger.info(f'Baking evaluated pose on {len(sample_frames)} keyframe(s) in {range_start}-{range_end}')
 		else:
-			action = arm.animation_data.action if arm.animation_data is not None else None
-			if action is not None:
-				frame_start = int(round(action.frame_range[0]))
-				frame_end = int(round(action.frame_range[1]))
+			if range_start is not None:
+				frame_start, frame_end = range_start, range_end
 			else:
-				frame_start = int(scene.frame_start)
-				frame_end = int(scene.frame_end)
-			if frame_end < frame_start:
-				frame_start, frame_end = frame_end, frame_start
+				action = arm.animation_data.action if arm.animation_data is not None else None
+				if action is not None:
+					frame_start = int(round(action.frame_range[0]))
+					frame_end = int(round(action.frame_range[1]))
+				else:
+					frame_start = int(scene.frame_start)
+					frame_end = int(scene.frame_end)
+				if frame_end < frame_start:
+					frame_start, frame_end = frame_end, frame_start
 			# Fallback: 3-frame steps at 30fps-style spacing
 			sample_frames = set(range(frame_start, frame_end + 1, 3))
 			sample_frames.add(frame_end)
-			logger.info(f'No loc/rot keys found; baking every 3 frames from {frame_start} to {frame_end}')
+			logger.info(f'No loc/rot keys in range; baking every 3 frames from {frame_start} to {frame_end}')
 
 		prev_scene_frame = scene.frame_current
 		try:
@@ -1264,6 +1777,14 @@ class SkeletorBOSMaker(bpy.types.Operator):
 				prev_baked = baked
 		finally:
 			scene.frame_set(prev_scene_frame)
+
+		item = getattr(self, "current_anim_item", None)
+		settings = context.scene.super_skeletor
+		if item is not None and item.firstframestance and settings.power_stance_action is not None:
+			power_pose = evaluate_power_stance_pose(context, arm, settings.power_stance_action)
+			stance_time = min(animframes.keys()) - 1 if animframes else 0
+			animframes[stance_time] = power_pose
+			logger.info("Injected Power Stance frame 1 as stance pose at sampler frame %s", stance_time)
 
 		logger.info("Baked Animframes: ")
 		for k in sorted(list(animframes.keys())):
@@ -1305,8 +1826,17 @@ class SkeletorBOSMaker(bpy.types.Operator):
 		return True
 
 
-class SkeletorLUSMaker(SkeletorBOSMaker):
-	bl_idname = "sskele.createlus"
+class SkeletorBOSMaker(SkeletorExportBase, bpy.types.Operator):
+	bl_idname = "superskele.export_bos"
+	bl_label = "Create BOS"
+	bl_description = "Export selected Anim entries as include-ready [blend]_[action].h files"
+	bl_options = {'REGISTER'}
+	export_suffix = ".h"
+	bos_include_export = True
+
+
+class SkeletorLUSMaker(SkeletorExportBase, bpy.types.Operator):
+	bl_idname = "superskele.export_lus"
 	bl_label = "Create LUS"
 	bl_description = "Export selected Anim entries as [blend]_[action].lua"
 	bl_options = {'REGISTER', 'UNDO'}
@@ -1659,8 +2189,8 @@ end
 		logger.info(f'Done writing LUS! ISWALK = {ISWALK} Varspeed = {VARIABLESPEED}')
 
 
-class SkeletorLUSTweenMaker(SkeletorBOSMaker):
-	bl_idname = "sskele.createlustween"
+class SkeletorLUSTweenMaker(SkeletorExportBase, bpy.types.Operator):
+	bl_idname = "superskele.export_lus_tween"
 	bl_label = "Create LUS Tween"
 	bl_description = "Export selected Anim entries as [blend]_[action]_tween.lua"
 	bl_options = {'REGISTER', 'UNDO'}
@@ -2218,8 +2748,7 @@ def register():
 				continue
 			bpy.utils.register_class(cls)
 			registered_now.append(cls)
-		if not hasattr(bpy.types.Scene, "super_skeletor"):
-			bpy.types.Scene.super_skeletor = PointerProperty(type=MySettings)
+		bpy.types.Scene.super_skeletor = PointerProperty(type=MySettings)
 	except Exception:
 		if hasattr(bpy.types.Scene, "super_skeletor"):
 			del bpy.types.Scene.super_skeletor
