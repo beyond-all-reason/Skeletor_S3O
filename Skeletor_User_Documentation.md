@@ -514,6 +514,27 @@ If neither Variable Speed nor Variable Amplitude is enabled, omit `maxSpeed`
 and the `Walk_INIT()` call. The unit script remains responsible for its own
 callbacks, aim handling, and signal choices.
 
+### Aiming pieces (`isAiming`)
+
+Pieces such as shoulders or lower arms are often animated by the aim script
+while the unit walks. Add a boolean custom property named `isAiming` (any
+capitalization; on the pose bone or on the bone) set to true to those bones.
+For walk (looping) Actions, the BOS export then groups that frame's move/turn
+commands for all flagged pieces into one block per keyframe, and does the same
+in `STOP_Walk()`:
+
+```bos
+			if (!isAiming) {
+				turn lloarm to x-axis <12.549999> speed <376.499963> / Walk_desiredFrames;
+				turn luparm to x-axis <-10.149999> speed <304.499976> / Walk_desiredFrames;
+			}
+```
+
+The header only reads `isAiming`: the owning unit script must declare
+`static-var isAiming;` and set it while aiming (for example `TRUE` in
+`AimWeapon` and `FALSE` in its restore routine). Non-walk exports and LUS
+exports ignore the property.
+
 ## Other export targets
 
 **Create LUS** writes one `[blend]_[action].lua` Lua Unit Script export per

@@ -89,6 +89,11 @@ such as `Walk_SIGNAL_MASK`, `Walk_DEFAULT_ANIM_TIME`, `Walk_STOP_SPEED`, and
 `Walk_MOVESCALE` when Variable Scale is enabled. Do not use the legacy global
 `MOVESCALE`, `SIG_WALK`, or `animSpeed` setup.
 
+Bones with a true boolean custom property `isAiming` (any capitalization) are
+wrapped in an `if (!isAiming) { ... }` block in every walk keyframe and in
+`STOP_Walk()`; the owning script declares and maintains `static-var isAiming`.
+See the user documentation for details.
+
 ## Recoil GLTF/GLB workflow
 
 For an S3O-derived GLTF/GLB model, export GLB with Blender's **+Y Up** option

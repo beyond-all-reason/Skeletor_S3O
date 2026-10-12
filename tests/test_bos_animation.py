@@ -211,3 +211,41 @@ def test_death_action_keeps_recursive_piece_explosion_in_named_entry_point():
 	assert "explode body type" in output
 	assert "explode arm type" in output
 	assert "CURRENT_SPEED" not in output
+
+
+AIM_FRAMES = {
+	0: {"pelvis": {"location1": 0.0}, "luparm": {"rot0": 0.0}, "lloarm": {"rot0": 0.0}},
+	3: {"pelvis": {"location1": 1.0}, "luparm": {"rot0": 10.0}, "lloarm": {"rot0": 5.0}},
+	6: {"pelvis": {"location1": 0.0}, "luparm": {"rot0": -10.0}, "lloarm": {"rot0": 0.0}},
+	9: {"pelvis": {"location1": 1.0}, "luparm": {"rot0": 10.0}, "lloarm": {"rot0": 5.0}},
+}
+
+
+def _block_after(output, marker):
+	start = output.index(marker)
+	return output[start:output.index("sleep", start)]
+
+
+def test_walk_groups_aiming_pieces_in_one_is_aiming_block_per_keyframe():
+	output = render_bos_animation(AIM_FRAMES, "Walk", aiming_pieces={"luparm", "lloarm", "missing"})
+	assert "// static-var isMoving, maxSpeed, isAiming;" in output
+	assert "static-var isAiming" not in output.replace("// static-var", "")
+	assert output.count("if (!isAiming) {") == 4  # first interval, two loop frames, STOP
+	frame = _block_after(output, "if (isMoving) { //Frame:6")
+	gate = frame.index("\t\t\tif (!isAiming) {")
+	assert frame.index("move pelvis") < gate
+	assert frame.index("\t\t\t\tturn lloarm") > gate
+	assert frame.index("\t\t\t\tturn luparm") > gate
+	assert frame.count("if (!isAiming)") == 1
+	assert frame.rstrip().endswith("}")
+	stop = output[output.index("STOP_Walk() {"):]
+	assert stop.index("move pelvis") < stop.index("\tif (!isAiming) {") < stop.index("\t\tturn luparm")
+	assert "missing" not in output.split("isAiming is FALSE:")[1].splitlines()[0]
+
+
+def test_aiming_gate_is_skipped_without_flagged_pieces_or_for_non_walk_actions():
+	plain = render_bos_animation(AIM_FRAMES, "Walk")
+	assert "isAiming" not in plain
+	assert "// static-var isMoving, maxSpeed;" in plain
+	idle = render_bos_animation(AIM_FRAMES, "Idle", is_walk=False, aiming_pieces={"luparm"})
+	assert "isAiming" not in idle
