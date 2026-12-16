@@ -5,7 +5,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from SuperSkeletor import render_bos_animation, sanitize_animation_name
+from SuperSkeletor import armature_piece_prefix, render_bos_animation, sanitize_animation_name
 
 
 FRAMES = {
@@ -249,3 +249,18 @@ def test_aiming_gate_is_skipped_without_flagged_pieces_or_for_non_walk_actions()
 	assert "// static-var isMoving, maxSpeed;" in plain
 	idle = render_bos_animation(AIM_FRAMES, "Idle", is_walk=False, aiming_pieces={"luparm"})
 	assert "isAiming" not in idle
+
+
+@pytest.mark.parametrize(
+	("armature", "gltf_workflow", "expected"),
+	[
+		("rig", True, ""),
+		("Armature", True, ""),
+		("rig", False, "rig_"),
+		("Armature", False, ""),
+	],
+)
+def test_glb_bone_pieces_carry_the_bare_bone_name(armature, gltf_workflow, expected):
+	assert armature_piece_prefix(armature, gltf_workflow) == expected
+	walk = render(piece_name_prefix=armature_piece_prefix(armature, gltf_workflow))
+	assert ("turn %sthigh to" % expected) in walk
