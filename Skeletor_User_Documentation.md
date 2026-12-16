@@ -558,6 +558,12 @@ local rest rotations. BOS/LUS axes remain the same as the S3O workflow: do
 not add a `#define GLTF` or use deprecated GLTF axis-remapping compiler
 flags.
 
+Recoil names GLB bone pieces by the bare bone name, so with **glTF
+Workflow** enabled the exported piece names are the bone names whatever the
+armature is called. With it disabled, an armature not named `Armature` still
+prefixes its pieces (`rig_torso`) for Assimp-loaded rigs. The skinned mesh
+node itself is not a piece: use the armature or a bone as the base piece.
+
 # Troubleshooting
 
 SuperSkeletor writes diagnostic output to Blender's system console and to a

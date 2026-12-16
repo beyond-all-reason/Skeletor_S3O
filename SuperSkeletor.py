@@ -82,6 +82,16 @@ def validate_action_name(name):
 	return sanitize_animation_name(name)
 
 
+def armature_piece_prefix(armature_name, gltf_workflow):
+	"""Piece-name prefix for the bones of an armature not named ``Armature``.
+
+	Recoil names GLB bone pieces by the bare bone name, so glTF exports get none.
+	"""
+	if gltf_workflow or armature_name == "Armature":
+		return ""
+	return armature_name + "_"
+
+
 def _number(value, brackets):
 	if abs(float(value)) < 0.0000005:
 		value = 0.0
@@ -694,7 +704,7 @@ def find_export_armature(context):
 	for o in context.scene.objects:
 		if o.type == "ARMATURE":
 			arm = o
-			prefix = o.name + "_"
+			prefix = armature_piece_prefix(o.name, context.scene.super_skeletor.gltf_workflow)
 			break
 	return arm, prefix
 
@@ -1713,7 +1723,7 @@ class SkeletorExportBase:
 				logger.info(f'{o} {o.type}')
 				if o.type == "ARMATURE":
 					logger.info(f'Found an armature{ o} {o.type}')
-					piecenameprefix = o.name + '_'
+					piecenameprefix = armature_piece_prefix(o.name, scene.super_skeletor.gltf_workflow)
 					arm = o
 			if arm is None:
 				logger.error("No possible armature type object found, exiting")
@@ -2525,8 +2535,9 @@ class SkeletorLUSTweenMaker(SkeletorExportBase, bpy.types.Operator):
 				piece_name = bone_name
 				if 'iktarget' in bone_name:
 					continue
-				if get_anim_flags(self, context)["SKINNING"]:	# SKINNING UI option is enabled
-					piece_name = arma.name + "_" + piece_name  # Something like "Armature_root", for "root" bone
+				# Assimp-loaded skinned rigs name pieces like "Armature_root"; GLB keeps the bone name.
+				if get_anim_flags(self, context)["SKINNING"] and not context.scene.super_skeletor.gltf_workflow:
+					piece_name = arma.name + "_" + piece_name
 				outputText += "local "+bone_name+" = piece '"+piece_name+"'\n"
 			outputText += '\nVFS.Include("scripts/include/springtweener.lua")\n\n'
 			firstLine = True
